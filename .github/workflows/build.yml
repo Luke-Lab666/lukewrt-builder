@@ -1,0 +1,276 @@
+name: Build Official OpenWrt x86/64 Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: "OpenWrt release version (use 'latest' for newest stable, or e.g. 25.12.7)"
+        required: true
+        default: "latest"
+        type: string
+      rootfs_size_mb:
+        description: "RootFS partition size in MB (e.g. 1024, 2048, 4096)"
+        required: true
+        default: "2048"
+        type: string
+      include_podman_ui:
+        description: "Bundle official luci-app-podman (+ zh-cn) .apk from GitHub Releases"
+        required: true
+        default: true
+        type: boolean
+      extra_packages:
+        description: "Optional extra packages or '-pkg' exclusions (space-separated)"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish built firmware & SHA-256 to GitHub Releases"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ImageBuilder host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libncurses-dev gawk git unzip file zstd \
+            rsync wget curl jq python3 xz-utils ca-certificates
+
+      - name: Validate inputs and resolve OpenWrt version
+        id: meta
+        env:
+          INPUT_VER: ${{ inputs.openwrt_version }}
+          INPUT_ROOTFS: ${{ inputs.rootfs_size_mb }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$INPUT_ROOTFS" =~ ^[0-9]+$ ]] || [ "$INPUT_ROOTFS" -lt 256 ] || [ "$INPUT_ROOTFS" -gt 16384 ]; then
+            echo "ERROR: rootfs_size_mb must be an integer between 256 and 16384 (got: $INPUT_ROOTFS)" >&2
+            exit 1
+          fi
+
+          if [ "$INPUT_VER" = "latest" ] || [ -z "$INPUT_VER" ]; then
+            VER="$(curl -fsSL --max-time 20 https://sysupgrade.openwrt.org/json/v1/overview.json | jq -r '.latest[0]')"
+          else
+            VER="$INPUT_VER"
+          fi
+
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-rc[0-9]+)?$ ]]; then
+            echo "ERROR: Invalid OpenWrt version format: $VER" >&2
+            exit 1
+          fi
+
+          BRANCH="$(echo "$VER" | cut -d. -f1-2)"
+          echo "Resolved OpenWrt version: $VER (branch: $BRANCH, rootfs: ${INPUT_ROOTFS}MB)"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "rootfs=$INPUT_ROOTFS" >> "$GITHUB_OUTPUT"
+
+      - name: Download and verify official OpenWrt ImageBuilder
+        id: ib
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          BASE_URL="https://downloads.openwrt.org/releases/${VER}/targets/x86/64"
+          curl -fsSL "${BASE_URL}/sha256sums" -o sha256sums.upstream
+
+          IB_FILE="$(awk '{gsub(/^\*/,"",$2); if ($2 ~ /^openwrt-imagebuilder-.*-x86-64\.Linux-x86_64\.tar\.(zst|xz)$/) {print $2; exit}}' sha256sums.upstream)"
+          if [ -z "$IB_FILE" ]; then
+            echo "ERROR: Could not locate x86-64 ImageBuilder in upstream sha256sums" >&2
+            cat sha256sums.upstream >&2
+            exit 1
+          fi
+
+          echo "Downloading ${IB_FILE}..."
+          curl -fSL --retry 3 "${BASE_URL}/${IB_FILE}" -o "${IB_FILE}"
+
+          echo "Verifying SHA-256 against official sha256sums..."
+          grep -F " *${IB_FILE}" sha256sums.upstream | sha256sum -c -
+
+          mkdir -p ib
+          case "$IB_FILE" in
+            *.tar.zst) tar --zstd -xf "${IB_FILE}" -C ib --strip-components=1 ;;
+            *.tar.xz)  tar -xJf "${IB_FILE}" -C ib --strip-components=1 ;;
+          esac
+          echo "ib_file=$IB_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch official luci-app-podman (.apk) release
+        if: ${{ inputs.include_podman_ui }}
+        id: podman_ui
+        env:
+          BRANCH: ${{ steps.meta.outputs.branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REL_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+            https://api.github.com/repos/Zerogiven-OpenWRT-Packages/luci-app-podman/releases/latest)"
+          TAG="$(echo "$REL_JSON" | jq -r '.tag_name')"
+          echo "Latest luci-app-podman release: $TAG"
+
+          # Detect package format used by this ImageBuilder (apk on 25.12+, ipk on 24.10)
+          if [ -x ib/staging_dir/host/bin/apk ] || grep -q "apk" ib/Makefile 2>/dev/null; then
+            EXT="apk"
+          else
+            EXT="ipk"
+          fi
+          echo "Detected ImageBuilder package format: .$EXT"
+
+          mkdir -p ib/packages
+          APP_URL="$(echo "$REL_JSON" | jq -r --arg b "$BRANCH" --arg e "$EXT" \
+            '.assets[] | select(.name | test("^luci-app-podman.*_" + $b + "\\." + $e + "$")) | .browser_download_url' | head -n1)"
+          if [ -z "$APP_URL" ]; then
+            APP_URL="$(echo "$REL_JSON" | jq -r --arg e "$EXT" \
+              '.assets[] | select(.name | test("^luci-app-podman.*\\." + $e + "$")) | .browser_download_url' | head -n1)"
+          fi
+
+          I18N_URL="$(echo "$REL_JSON" | jq -r --arg b "$BRANCH" --arg e "$EXT" \
+            '.assets[] | select(.name | test("^luci-i18n-podman-zh-cn.*_" + $b + "\\." + $e + "$")) | .browser_download_url' | head -n1)"
+          if [ -z "$I18N_URL" ]; then
+            I18N_URL="$(echo "$REL_JSON" | jq -r --arg e "$EXT" \
+              '.assets[] | select(.name | test("^luci-i18n-podman-zh-cn.*\\." + $e + "$")) | .browser_download_url' | head -n1)"
+          fi
+
+          if [ -z "$APP_URL" ]; then
+            echo "ERROR: Could not find luci-app-podman .${EXT} asset in release ${TAG}" >&2
+            exit 1
+          fi
+
+          curl -fSL "$APP_URL" -o "ib/packages/$(basename "$APP_URL")"
+          PODMAN_PKGS="luci-app-podman"
+          if [ -n "$I18N_URL" ]; then
+            curl -fSL "$I18N_URL" -o "ib/packages/$(basename "$I18N_URL")"
+            PODMAN_PKGS="$PODMAN_PKGS luci-i18n-podman-zh-cn"
+          fi
+          ls -lh ib/packages/
+          echo "podman_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "podman_pkgs=$PODMAN_PKGS" >> "$GITHUB_OUTPUT"
+
+      - name: Configure RootFS size and build firmware image
+        env:
+          ROOTFS: ${{ steps.meta.outputs.rootfs }}
+          PODMAN_PKGS: ${{ steps.podman_ui.outputs.podman_pkgs }}
+          EXTRA_PKGS: ${{ inputs.extra_packages }}
+        run: |
+          set -euo pipefail
+          cd ib
+
+          # Configure Legacy BIOS SquashFS combined image only + custom RootFS size
+          sed -i \
+            -e "s/^CONFIG_TARGET_ROOTFS_PARTSIZE=.*/CONFIG_TARGET_ROOTFS_PARTSIZE=${ROOTFS}/" \
+            -e 's/^CONFIG_GRUB_EFI_IMAGES=y/# CONFIG_GRUB_EFI_IMAGES is not set/' \
+            -e 's/^CONFIG_TARGET_ROOTFS_EXT4FS=y/# CONFIG_TARGET_ROOTFS_EXT4FS is not set/' \
+            -e 's/^CONFIG_VDI_IMAGES=y/# CONFIG_VDI_IMAGES is not set/' \
+            -e 's/^CONFIG_VMDK_IMAGES=y/# CONFIG_VMDK_IMAGES is not set/' \
+            -e 's/^CONFIG_VHDX_IMAGES=y/# CONFIG_VHDX_IMAGES is not set/' \
+            -e 's/^CONFIG_QCOW2_IMAGES=y/# CONFIG_QCOW2_IMAGES is not set/' \
+            -e 's/^CONFIG_ISO_IMAGES=y/# CONFIG_ISO_IMAGES is not set/' \
+            .config
+
+          if ! grep -q "^CONFIG_TARGET_ROOTFS_PARTSIZE=${ROOTFS}$" .config; then
+            echo "CONFIG_TARGET_ROOTFS_PARTSIZE=${ROOTFS}" >> .config
+          fi
+
+          # Collect package list from packages.txt + optional podman UI + user extra_packages
+          BASE_PKGS="$(grep -vE '^\s*(#|$)' ../packages.txt | tr '\n' ' ')"
+          ALL_PKGS="$(echo "$BASE_PKGS $PODMAN_PKGS $EXTRA_PKGS" | xargs)"
+          echo "PACKAGES ($ROOTFS MB rootfs): $ALL_PKGS"
+
+          make image \
+            PROFILE="generic" \
+            PACKAGES="$ALL_PKGS" \
+            EXTRA_IMAGE_NAME="lukewrt-${ROOTFS}m"
+
+      - name: Verify image integrity and collect outputs
+        id: out
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+          ROOTFS: ${{ steps.meta.outputs.rootfs }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="dist"
+          mkdir -p "$OUT_DIR"
+
+          IMG="$(find ib/bin/targets/x86/64 -maxdepth 1 -type f -name '*generic-squashfs-combined.img.gz' | head -n1)"
+          MANIFEST="$(find ib/bin/targets/x86/64 -maxdepth 1 -type f -name '*.manifest' | head -n1)"
+
+          if [ -z "$IMG" ]; then
+            echo "ERROR: Expected *generic-squashfs-combined.img.gz not found!" >&2
+            ls -la ib/bin/targets/x86/64 >&2
+            exit 1
+          fi
+
+          echo "Testing gzip integrity of $IMG..."
+          gzip -t "$IMG"
+
+          # Verify MBR + partition table inside the decompressed image
+          gzip -dc "$IMG" > /tmp/verify.img
+          echo "=== Partition table verification ==="
+          fdisk -l /tmp/verify.img
+          rm -f /tmp/verify.img
+
+          cp "$IMG" "$OUT_DIR/"
+          [ -n "$MANIFEST" ] && cp "$MANIFEST" "$OUT_DIR/"
+
+          (cd "$OUT_DIR" && sha256sum * > SHA256SUMS.txt)
+          cat "$OUT_DIR/SHA256SUMS.txt"
+
+          IMG_NAME="$(basename "$IMG")"
+          echo "img_name=$IMG_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}-r${ROOTFS}m-$(date -u +%Y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+
+          # Verify key packages are present in manifest (and dropbear/uhttpd absent)
+          if [ -n "$MANIFEST" ]; then
+            echo "=== Package manifest audit ==="
+            for must in openssh-server luci-nginx nginx-mod-dav-ext adguardhome tailscale podman samba4-server avahi-dbus-daemon sqm-scripts owut; do
+              grep -q "^${must} " "$MANIFEST" && echo "OK   $must" || { echo "MISS $must" >&2; exit 1; }
+            done
+            for forbid in dropbear uhttpd; do
+              if grep -q "^${forbid} " "$MANIFEST"; then
+                echo "WARN: $forbid unexpectedly present in manifest!" >&2
+                exit 1
+              else
+                echo "ABSENT $forbid (expected)"
+              fi
+            done
+          fi
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ steps.meta.outputs.version }}-x86_64-${{ steps.meta.outputs.rootfs }}m
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.out.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+          ROOTFS: ${{ steps.meta.outputs.rootfs }}
+          IMG_NAME: ${{ steps.out.outputs.img_name }}
+          PODMAN_TAG: ${{ steps.podman_ui.outputs.podman_tag }}
+        run: |
+          set -euo pipefail
+          NOTES="Official OpenWrt **${VER}** (x86/64 Generic, Legacy BIOS, SquashFS)
+          - RootFS size: **${ROOTFS} MB**
+          - SSH: OpenSSH only (Dropbear excluded)
+          - Web UI: Nginx + LuCI + WebDAV module (uHTTPd excluded), official themes only
+          - Core stack: AdGuard Home, Tailscale, Rootless Podman (+ luci-app-podman ${PODMAN_TAG:-disabled}), Samba4 + Avahi, SQM CAKE, ACME, Cloudflare DDNS, UPnP, collectd, nlbwmon, owut
+          - Image: \`${IMG_NAME}\`
+
+          Verify checksum with \`SHA256SUMS.txt\` before flashing."
+
+          gh release create "$TAG" dist/* \
+            --title "OpenWrt ${VER} x86/64 (${ROOTFS}MB)" \
+            --notes "$NOTES"
