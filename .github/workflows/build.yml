@@ -145,10 +145,30 @@ jobs:
             exit 1
           fi
 
-          curl -fSL "$APP_URL" -o "ib/packages/$(basename "$APP_URL")"
+          download_and_normalize() {
+            local url="$1"
+            local raw="ib/packages/$(basename "$url")"
+            curl -fSL "$url" -o "$raw"
+            if [ "$EXT" = "apk" ] && [ -x ib/staging_dir/host/bin/apk ]; then
+              # APK expects local repository filenames to match "<name>-<version>.apk"
+              local meta pkgname pkgver norm
+              meta="$(ib/staging_dir/host/bin/apk adbdump "$raw" 2>/dev/null | head -n 40 || true)"
+              pkgname="$(printf '%s\n' "$meta" | awk '/^[[:space:]]*name:/ {print $2; exit}')"
+              pkgver="$(printf '%s\n' "$meta" | awk '/^[[:space:]]*version:/ {print $2; exit}')"
+              if [ -n "$pkgname" ] && [ -n "$pkgver" ]; then
+                norm="ib/packages/${pkgname}-${pkgver}.apk"
+                if [ "$raw" != "$norm" ]; then
+                  mv -f "$raw" "$norm"
+                  echo "Normalized $(basename "$raw") -> $(basename "$norm")"
+                fi
+              fi
+            fi
+          }
+
+          download_and_normalize "$APP_URL"
           PODMAN_PKGS="luci-app-podman"
           if [ -n "$I18N_URL" ]; then
-            curl -fSL "$I18N_URL" -o "ib/packages/$(basename "$I18N_URL")"
+            download_and_normalize "$I18N_URL"
             PODMAN_PKGS="$PODMAN_PKGS luci-i18n-podman-zh-cn"
           fi
           ls -lh ib/packages/
